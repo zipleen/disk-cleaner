@@ -1,3 +1,4 @@
+dist/
 DiskCleaner.app
 .build
 .DS_Store

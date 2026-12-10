@@ -10,6 +10,7 @@ final class Store: ObservableObject {
     @Published var status = "Press Scan to start."
     @Published var progress: Double = 0
     @Published var log: String = ""
+    @Published var adminStatus = ""
     var adminNodes: [Node] = []
 
     var selectedLeaves: [Node] { tree.flatMap { $0.leaves }.filter { selected.contains($0.id) } }
@@ -51,7 +52,7 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Adds the admin-scanned nodes to the "Other users" category.
+    /// Adds the admin-scanned user groups to the "Other users" category.
     func mergeAdmin() {
         guard !adminNodes.isEmpty else { return }
         let cat: Node
@@ -60,7 +61,10 @@ final class Store: ObservableObject {
             cat.note = "Other accounts' caches (deleting needs admin)"
             tree.append(cat)
         }
-        var kids = (cat.children ?? []).filter { k in !adminNodes.contains { $0.id == k.id } }
+        let prefixes = adminNodes.compactMap { $0.path }
+        var kids = (cat.children ?? []).filter { k in
+            !adminNodes.contains { $0.id == k.id } && !prefixes.contains { k.path?.hasPrefix($0) == true }
+        }
         kids += adminNodes
         kids.sort { $0.size > $1.size }
         cat.children = kids; cat.size = kids.reduce(0) { $0 + $1.size }
@@ -69,30 +73,20 @@ final class Store: ObservableObject {
 
     func scanOtherUsers() {
         guard !scanning else { return }
-        scanning = true; status = "Waiting for administrator password…"
-        let me = NSUserName()
-        let script = "for u in /Users/*; do n=$(/usr/bin/basename \"$u\"); [ \"$n\" = Shared ] && continue; [ \"$n\" = " + shellQuote(me) + " ] && continue; "
-            + "for p in \"$u/Library/Caches\" \"$u/Library/Developer/Xcode/DerivedData\" \"$u/Library/Developer/CoreSimulator/Devices\" \"$u\"/Library/Developer/Xcode/*DeviceSupport \"$u\"/.cache/* \"$u/.gradle/caches\" \"$u/go/pkg/mod/cache\"; do "
-            + "[ -e \"$p\" ] && /usr/bin/du -sk \"$p\" 2>/dev/null; done; done; true"
+        guard let script = Bundle.main.path(forResource: "scan_users", ofType: "py") else { adminStatus = "scan_users.py not found in app bundle."; return }
+        scanning = true; status = ""; adminStatus = "Scan other users: waiting for administrator password…"
+        let cmd = "DC_SKIP_USER=" + shellQuote(NSUserName()) + " /usr/bin/python3 -I " + shellQuote(script)
         Task.detached { [weak self] in
-            let r = runAdmin(script)
+            let r = runAdmin(cmd)
             await MainActor.run {
                 guard let self else { return }
                 self.scanning = false
-                if let e = r.error { self.status = "Admin scan failed: " + e; return }
-                var nodes: [Node] = []
-                for line in (r.out ?? "").components(separatedBy: .newlines) {
-                    let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
-                    guard parts.count == 2, let kb = Int64(parts[0].trimmingCharacters(in: .whitespaces)), kb > 0, parts[1].hasPrefix("/Users/") else { continue }
-                    let comps = parts[1].split(separator: "/").map(String.init)
-                    let rel = comps.dropFirst(2).joined(separator: "/")
-                    let n = Node(name: "\(comps[1]): \(rel)", path: parts[1])
-                    n.size = kb * 1024; n.needsAdmin = true
-                    nodes.append(n)
-                }
+                if let e = r.error { self.adminStatus = "Scan other users failed: " + e; return }
+                let nodes = parseUserScan(r.out ?? "")
                 self.adminNodes = nodes
                 self.mergeAdmin()
-                self.status = "Other users: \(nodes.count) admin-scanned items (\(fmt(nodes.reduce(0) { $0 + $1.size })))."
+                let items = nodes.reduce(0) { $0 + $1.leaves.count }
+                self.adminStatus = "Scan other users: \(nodes.count) users, \(items) items, \(fmt(nodes.reduce(0) { $0 + $1.size }))."
             }
         }
     }
@@ -118,13 +112,24 @@ final class Store: ObservableObject {
         status = "Cleaning…"
         Task.detached { [weak self] in
             var errors: [String] = []
-            for n in items {
+            let me = NSUserName()
+            let batch = items.filter { $0.needsAdmin && ($0.path ?? "").hasPrefix("/Users/") }
+            let batchIDs = Set(batch.map { $0.id })
+            if !batch.isEmpty {
+                do {
+                    let paths = try batch.map { try validatedUserPath($0.path ?? "", me: me) }
+                    let cmd = "/bin/rm -rf " + paths.map(shellQuote).joined(separator: " ")
+                    if let e = runAdmin(cmd).error { errors.append("Other users: " + e) }
+                } catch { errors.append("Other users: \(error.localizedDescription)") }
+            }
+            for n in items where !batchIDs.contains(n.id) {
                 do { try perform(n, permanent: permanent) } catch { errors.append("\(n.name): \(error.localizedDescription)") }
             }
             await MainActor.run {
                 self?.log = errors.joined(separator: "\n")
                 self?.status = errors.isEmpty ? "Done." : "Done with \(errors.count) errors (see log)."
                 self?.scanning = false
+                if !batch.isEmpty { self?.adminNodes = []; self?.adminStatus = "Other users changed: scan them again to refresh." }
                 self?.scan()
             }
         }
@@ -159,6 +164,65 @@ func perform(_ n: Node, permanent: Bool) throws {
             try fm.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil)
         }
     }
+}
+
+/// Refuses anything that is not strictly inside another user's home folder.
+func validatedUserPath(_ p: String, me: String) throws -> String {
+    let comps = p.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    // ["", "Users", user, x, ...]
+    guard p.hasPrefix("/Users/"), comps.count >= 4, !comps[2].isEmpty, comps[2] != me, comps[2] != "Shared", !comps[2].hasPrefix("."),
+          !comps.contains(".."), !comps.dropFirst().contains(""), !p.contains("\n") else {
+        throw CleanError(msg: "Refusing to delete suspicious path: " + p)
+    }
+    return p
+}
+
+let userKinds: [(id: String, title: String, note: String?)] = [
+    ("derived", "Xcode DerivedData", "rebuilds automatically"),
+    ("sim", "Simulator devices", "installed test apps & data"),
+    ("devsupport", "Xcode device support", "re-created when the device is connected"),
+    ("archives", "Xcode Archives", nil),
+    ("caches", "Caches", "rebuilds automatically"),
+    ("trash", "Trash", "your call"),
+    ("downloads", "Downloads (>= 200 MB)", "your call"),
+]
+
+/// Turns the JSON lines of scan_users.py into user -> kind -> item nodes.
+func parseUserScan(_ out: String) -> [Node] {
+    var byUser: [String: [String: [Node]]] = [:]
+    for line in out.components(separatedBy: .newlines) {
+        guard let d = line.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let user = o["user"] as? String, let kind = o["kind"] as? String, let path = o["path"] as? String,
+              let size = (o["size"] as? NSNumber)?.int64Value, path.hasPrefix("/Users/\(user)/") else { continue }
+        let n = Node(name: (o["name"] as? String) ?? (path as NSString).lastPathComponent, path: path)
+        n.size = size; n.needsAdmin = true
+        let m = (o["mtime"] as? Double).map { Date(timeIntervalSince1970: $0) }
+        let det = (o["detail"] as? String) ?? ""
+        n.detail = dateStr(m)
+        let kn = userKinds.first { $0.id == kind }?.note
+        switch kind {
+        case "derived": n.note = [kn, det.isEmpty ? nil : "project: " + det].compactMap { $0 }.joined(separator: " - ")
+        case "sim": n.note = [kn, "id " + det].compactMap { $0 }.joined(separator: " - ")
+        default: n.note = kn
+        }
+        byUser[user, default: [:]][kind, default: []].append(n)
+    }
+    var result: [Node] = []
+    for (user, kinds) in byUser {
+        var groups: [Node] = []
+        for k in userKinds {
+            guard var items = kinds[k.id], !items.isEmpty else { continue }
+            items.sort { $0.size > $1.size }
+            let g = Node(id: "ou:\(user):\(k.id)", name: k.title, children: items)
+            g.size = items.reduce(0) { $0 + $1.size }; g.note = k.note
+            groups.append(g)
+        }
+        groups.sort { $0.size > $1.size }
+        let u = Node(id: "ou:\(user)", name: user, path: "/Users/\(user)/", children: groups)
+        u.size = groups.reduce(0) { $0 + $1.size }
+        result.append(u)
+    }
+    return result.sorted { $0.size > $1.size }
 }
 
 func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }

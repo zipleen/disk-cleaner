@@ -15,7 +15,7 @@ Build: `./build.sh` (swift build + wraps DiskCleaner.app, ad-hoc signed). Run: `
 8. Claude Code & app leftovers: /private/tmp/claude-<uid>/s/* sessions (older than 6 h pre-checked), old CLI versions (all but newest / in-use),
    ShipIt cache (pre-checked), other com.anthropic.* caches, ~/.claude/projects (conversation history, unchecked)
 9. Toolchains & environments: Gradle dists (all but newest pre-checked), Android emulator/system-images, rustup toolchains, nvm Node versions (all but newest), ~/.venvs
-10. Other users: readable caches per account; toolbar button "Scan other users (admin)" runs one admin `du` script and adds the results (deleted via admin `rm -rf`)
+10. Other users: readable caches per account; toolbar button "Scan other users (admin)" runs one read-only admin script (`Scripts/scan_users.py`, one password prompt) and lists per user: DerivedData projects (with workspace path), simulator devices (name/runtime/state), device support, archives, caches >= 20 MB, Trash and big Downloads, each with size/date/path. Nothing is pre-checked; selected items are deleted by a single admin `rm -rf` (paths validated to be inside another user's home).
 Other dev caches also gained SwiftPM artifacts/repositories, clang module cache (pre-checked), CoreDevice, `*-target` build dirs and a "brew cleanup" action (`brew cleanup --prune=all`).
 
 Nothing is removed without clicking a button and confirming. Right-click a row to reveal in Finder.

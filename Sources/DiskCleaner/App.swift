@@ -25,6 +25,11 @@ struct CleanerView: View {
                 Text(store.status).foregroundStyle(.secondary)
                 Spacer()
             }.padding(8)
+            HStack {
+                Text(store.adminStatus.isEmpty ? "Scan other users only reads (one password prompt); nothing is deleted until you select items and confirm." : store.adminStatus)
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+            }.padding(.horizontal, 8).padding(.bottom, 4)
             Divider()
             List(store.tree, children: \.children) { n in
                 Row(node: n, store: store)
